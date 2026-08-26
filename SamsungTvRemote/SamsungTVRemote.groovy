@@ -20,7 +20,13 @@ b.	Added DIAL-based streaming app detection: attributes streamingApp and inMovie
 c.	Namespace is "lpezet", not "davegut", so this driver installs alongside the original
 	instead of replacing it.  Existing devices must be switched to it by hand (Device
 	page, Type = "Samsung TV Remote" under lpezet, then Save Preferences).
-d.	version() reports 2.3.9.3, matching packageManifest.json.
+d.	The streaming app poll interval is in seconds, not minutes, and sub-minute
+	intervals (10/20/30s) are scheduled with a Quartz cron because runEvery1Minute is
+	the shortest built-in helper.  An interval saved by 2.3.9.3 or earlier is converted
+	from minutes to seconds once, on the first save under this version.
+e.	dialParse() publishes a running app as soon as its DIAL response lands instead of
+	waiting for dialFinish, so streamingApp no longer trails state.dialFound.
+f.	version() reports 2.3.9.4, matching packageManifest.json.
 ===========================================================================================*/
 def driverVer() { return version() }
 import groovy.json.JsonOutput
@@ -64,8 +70,8 @@ metadata {
 		input ("pollInterval","enum", title: "Power Polling Interval (seconds)",
 			   options: ["off", "10", "20", "30", "60"], defaultValue: "60")
 	//	Fork:  DIAL-based streaming app detection
-		input ("dialPollInterval", "enum", title: "Streaming App Polling Interval (minutes)",
-			   options: ["1", "5", "10", "30"], defaultValue: "1")
+		input ("dialPollInterval", "enum", title: "Streaming App Polling Interval (seconds)",
+			   options: ["10", "20", "30", "60", "300", "600", "1800"], defaultValue: "60")
 		input ("movieApps", "text", title: "Movie app DIAL names (comma separated)",
 			   defaultValue: "Netflix,PrimeVideo,Hulu,Disney")
 		input ("dialPort", "enum", title: "DIAL Port (8080 = legacy, 8001 = Tizen)",
@@ -222,18 +228,41 @@ def onPollParse(resp, data) {
 
 //	===== Fork:  DIAL Streaming App Detection =====
 def setDialPollInterval() {
-	def interval = (settings.dialPollInterval ?: "1").toString()
+	//	The interval was expressed in minutes through 2.3.9.3 and in seconds from
+	//	2.3.9.4 on.  Convert once so an existing "10" (ten minutes) does not silently
+	//	become a ten second poll.
+	if (state.dialPollUnits != "seconds") {
+		def oldMins = settings.dialPollInterval
+		if (oldMins != null) {
+			def asSecs = ["1": "60", "5": "300",
+						  "10": "600", "30": "1800"][oldMins.toString()]
+			if (asSecs != null) {
+				device.updateSetting("dialPollInterval", [type: "enum", value: asSecs])
+				logInfo("setDialPollInterval: migrated ${oldMins} minutes to ${asSecs} seconds.")
+			}
+		}
+		state.dialPollUnits = "seconds"
+	}
+	def interval = (settings.dialPollInterval ?: "60").toString()
 	if (settings.dialPollInterval == null) {
-		device.updateSetting("dialPollInterval", [type: "enum", value: "1"])
+		device.updateSetting("dialPollInterval", [type: "enum", value: "60"])
 	}
 	unschedule("dialPoll")
 	switch(interval) {
-		case "1":  runEvery1Minute(dialPoll); break
-		case "5":  runEvery5Minutes(dialPoll); break
-		case "10": runEvery10Minutes(dialPoll); break
-		case "30": runEvery30Minutes(dialPoll); break
-		default:   runEvery1Minute(dialPoll); break
+		case "60":   runEvery1Minute(dialPoll); break
+		case "300":  runEvery5Minutes(dialPoll); break
+		case "600":  runEvery10Minutes(dialPoll); break
+		case "1800": runEvery30Minutes(dialPoll); break
+		default:
+			//	Quartz cron with a seconds field.  runEvery1Minute is the shortest
+			//	built-in helper, so sub-minute polling has to go through schedule().
+			schedule("0/${interval} * * * * ?", dialPoll)
+			break
 	}
+	//	dialFinish only supplies the "none" fallback, but it still has to land before
+	//	the next poll resets state.dialFound.
+	def secs = interval.toInteger()
+	state.dialFinishDelay = Math.max(2, Math.min(6, secs - 3))
 	return interval
 }
 
@@ -257,7 +286,7 @@ def dialPoll() {
 						 [app: app])
 		}
 	}
-	runIn(6, dialFinish)
+	runIn((state.dialFinishDelay ?: 6), dialFinish)
 }
 
 def dialParse(resp, data) {
@@ -271,7 +300,13 @@ def dialParse(resp, data) {
 	}
 	//	Only a running app sets the found app.  Not-running responses are ignored so
 	//	that dialFinish falls back to the "none" set at the start of the poll.
-	if (running) { state.dialFound = data.app }
+	//	A running app is published as soon as its response lands rather than waiting
+	//	for dialFinish, so streamingApp tracks state.dialFound instead of trailing it
+	//	by the finish delay.  dialFinish is then only the "none" fallback.
+	if (running) {
+		state.dialFound = data.app
+		setApp(data.app)
+	}
 	logData << [running: running]
 	logDebug(logData)
 }
@@ -1655,7 +1690,7 @@ library ( // library marker davegut.Logging, line 1
 
 def nameSpace() { return "lpezet" } // library marker davegut.Logging, line 10
 
-def version() { return "2.3.9.3" } // library marker davegut.Logging, line 12
+def version() { return "2.3.9.4" } // library marker davegut.Logging, line 12
 
 def label() { // library marker davegut.Logging, line 14
 	if (device) {  // library marker davegut.Logging, line 15
