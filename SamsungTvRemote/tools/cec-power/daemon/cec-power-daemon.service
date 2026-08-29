@@ -1,0 +1,22 @@
+#	Install:
+#	  sudo cp cec-power-daemon.py /usr/local/bin/
+#	  sudo cp cec-power-daemon.service /etc/systemd/system/
+#	  sudo systemctl enable --now cec-power-daemon
+#
+#	Runs as root for /dev/cec0.  To drop privileges instead, add the service user to
+#	a group with rw on the device via a udev rule and set User= below.
+[Unit]
+Description=TV power state from HDMI-CEC broadcasts
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/cec-power-daemon.py --device /dev/cec0 --port 8099
+Restart=always
+RestartSec=5
+#	The daemon logs events to stderr; journalctl -u cec-power-daemon -f to watch.
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

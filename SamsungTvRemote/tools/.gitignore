@@ -1,0 +1,6 @@
+#	The measurement scripts write their CSV into the working directory, so a stray
+#	run does not show up as untracked noise.  Captures worth keeping go in captures/,
+#	which these patterns deliberately do not reach (leading slash = this dir only).
+/tv-probe-*.csv
+/cec-probe-*.csv
+/cec-monitor-*.csv

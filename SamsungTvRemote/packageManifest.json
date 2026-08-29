@@ -1,12 +1,12 @@
 {
   "packageName": "Samsung TV Remote (2018 Tizen fork)",
   "author": "David Gutheinz (fork maintained by lpezet)",
-  "version": "2.3.9.4",
+  "version": "2.3.9.5",
   "minimumHEVersion": "2.3.9",
   "documentationLink": "https://github.com/lpezet/HubitatActive/blob/master/SamsungTvRemote/README.md",
   "communityLink": "https://community.hubitat.com/t/samsung-hubitat-tv-integration/55120",
-  "dateReleased": "2026-8-26",
-  "releaseNotes" : "Unofficial fork of David Gutheinz's Samsung TV Remote 2.3.9.  Not published or supported by the original author.  Fork changes: (1) onPollParse() treats a 200 response with no device.PowerState field as powered on, so 2018 Tizen models are no longer reported as off.  (2) Added DIAL-based streaming app detection with the streamingApp and inMovieApp attributes, configured by the movieApps, dialPollInterval and dialPort preferences.  (3) Driver namespace is \"lpezet\", so this installs alongside the original rather than replacing it; existing devices must be switched to the new Type by hand.  2.3.9.3: the streaming app poll always schedules, including on the first save, and \"off\" is no longer offered as an interval.  2.3.9.4: the streaming app poll interval is now in seconds and allows 10/20/30 second polling; an interval saved by an earlier version is converted from minutes to seconds once, on the first save.  A running app is also published as soon as its DIAL response arrives rather than at the end of the poll.",
+  "dateReleased": "2026-8-29",
+  "releaseNotes": "Unofficial fork of David Gutheinz's Samsung TV Remote 2.3.9.  Not published or supported by the original author.  Fork changes: (1) onPollParse() treats a 200 response with no device.PowerState field as powered on, so 2018 Tizen models are no longer reported as off.  (2) Added DIAL-based streaming app detection with the streamingApp and inMovieApp attributes, configured by the movieApps, dialPollInterval and dialPort preferences.  (3) Driver namespace is \"lpezet\", so this installs alongside the original rather than replacing it; existing devices must be switched to the new Type by hand.  2.3.9.3: the streaming app poll always schedules, including on the first save, and \"off\" is no longer offered as an interval.  2.3.9.4: the streaming app poll interval is now in seconds and allows 10/20/30 second polling; an interval saved by an earlier version is converted from minutes to seconds once, on the first save.  A running app is also published as soon as its DIAL response arrives rather than at the end of the poll.  2.3.9.5: optional HDMI-CEC power detection.  Port 8001 is not a power signal on 2018 models -- after a power-off it answers again for ~100 s while the TV is genuinely off, so switch reads on for a TV that has been off for two minutes.  Set the cecHost preference to a CEC listener (see SamsungTvRemote/tools/cec-power) and switch follows the TV's own STANDBY/ACTIVE_SOURCE broadcasts instead, with the new tvPowerSource and cecListener attributes showing which signal is driving it.  Leave cecHost blank and power detection is unchanged.",
   "drivers": [
     {
       "id": "b65cee3e-2c83-4281-97bb-fee7a20f5d0b",
