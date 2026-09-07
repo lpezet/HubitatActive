@@ -37,7 +37,9 @@ g.	Optional HDMI-CEC power detection.  Port 8001 is not a power signal on 2018 m
 	switch reads on for a TV that has been off for two minutes.  Set cecHost to the
 	address of a CEC listener (SamsungTvRemote/tools/cec-power) and switch follows the
 	TV's own STANDBY/ACTIVE_SOURCE broadcasts instead.  Leave cecHost blank and the
-	driver behaves exactly as before.
+	driver behaves exactly as before.  cecType picks the listener: "daemon" for the
+	Python daemon on a Linux host, "slwf-08" for the ESPHome board, which serves the
+	same belief as two web_server entities rather than one JSON document.
 ===========================================================================================*/
 def driverVer() { return version() }
 import groovy.json.JsonOutput
@@ -87,9 +89,13 @@ metadata {
 	//	are meaningful before a TV is configured, and an input behind that guard becomes
 	//	uneditable if deviceIp is ever cleared.
 		input ("cecHost", "text",
-			   title: "HDMI-CEC power daemon IP (blank = detect power from the TV probe)",
+			   title: "HDMI-CEC listener IP (blank = detect power from the TV probe)",
 			   defaultValue: "")
-		input ("cecPort", "number", title: "HDMI-CEC power daemon port", defaultValue: 8099)
+		input ("cecType", "enum", title: "HDMI-CEC listener type",
+			   options: ["daemon", "slwf-08"], defaultValue: "daemon")
+		input ("cecPort", "number",
+			   title: "HDMI-CEC listener port (daemon 8099, slwf-08 80)",
+			   defaultValue: 8099)
 	//	Fork:  DIAL-based streaming app detection
 		input ("dialPollInterval", "enum", title: "Streaming App Polling Interval (seconds)",
 			   options: ["10", "20", "30", "60", "300", "600", "1800"], defaultValue: "60")
@@ -158,7 +164,22 @@ def setCecPower() {
 	//	Belief is not carried across a save:  the listener is asked again on the next
 	//	poll and will say "unknown" if it genuinely does not know.
 	setCecListener("down")
-	return "http://${cecHost}:${cecPort ?: 8099}/power"
+	return cecPowerUrl()
+}
+
+//	Two listeners serve the same belief over different shapes.  "daemon" is the Python
+//	daemon on a Linux host (tools/cec-power/daemon), which serves the whole contract as
+//	one JSON document.  "slwf-08" is the ESPHome board (tools/cec-power/slwf-08), where
+//	ESPHome's web_server exposes one endpoint per entity and cannot serve an arbitrary
+//	document -- so the same fields are read from two entities instead.
+def cecIsEsphome() { return (cecType ?: "daemon") == "slwf-08" }
+
+def cecBaseUrl() {
+	return "http://${cecHost}:${cecPort ?: (cecIsEsphome() ? 80 : 8099)}"
+}
+
+def cecPowerUrl() {
+	return cecIsEsphome() ? "${cecBaseUrl()}/text_sensor/tv_power" : "${cecBaseUrl()}/power"
 }
 
 def setOnPollInterval() {
@@ -231,8 +252,7 @@ def onPoll() {
 	//	Fork:  when a CEC listener is configured it, not the probe above, decides power.
 	//	Piggybacks on this schedule, so pollInterval = "off" disables both.
 	if (cecHost) {
-		asynchttpGet("cecPollParse",
-					 [uri: "http://${cecHost}:${cecPort ?: 8099}/power", timeout: 4])
+		asynchttpGet("cecPollParse", [uri: cecPowerUrl(), timeout: 4])
 	}
 	if (getDataValue("driverVersion") != driverVer()) {
 		logInfo("Auto Configuring changes to this TV.")
@@ -295,6 +315,11 @@ def cecPollParse(resp, data) {
 		logWarn(logData << [listener: "unreachable"] << holdCecBelief())
 		return
 	}
+	if (cecIsEsphome()) {
+		cecEsphomeParse(cec, logData)
+		return
+	}
+
 	String listener = cec.listener ?: "down"
 	setCecListener(listener)
 	if (listener != "up") {
@@ -318,6 +343,67 @@ def cecPollParse(resp, data) {
 		logData << [bootstrap: "cec unknown past ${cecBootstrapSecs()}s uptime"]
 	} else {
 		//	Below the window a quiet bus proves nothing:  the listener may have started
+		//	inside a ghost whose final STANDBY has not arrived yet.
+		logData << [holding: "cec unknown, uptime ${uptime}s"]
+	}
+	logDebug(logData)
+}
+
+//	===== Fork:  SLWF-08 (ESPHome) shape =====
+//	GET /text_sensor/tv_power -> {"id":"text_sensor-tv_power","state":"off","value":"off"}
+//
+//	There is no listener-health field to read and none is needed:  on the board the CEC
+//	component and the web server are one firmware image, so an answered request IS a
+//	live listener.  The daemon's "up but listener down" state cannot occur here -- if
+//	the CEC side dies the whole board is gone, which surfaces as "unreachable" above.
+def cecEsphomeParse(cec, Map logData) {
+	setCecListener("up")
+	state.cecLastGood = now()
+	String power = cec.value ?: cec.state
+	logData << [power: power]
+
+	if (power == "on" || power == "off") {
+		logData << setTvPower(power, "cec")
+		logDebug(logData)
+		return
+	}
+	//	"unknown" is the only branch that needs uptime, so it is the only one that costs
+	//	a second request -- the common case stays a single GET.  The bootstrap constant
+	//	deliberately stays in the driver rather than being duplicated into the YAML, so
+	//	both listeners are judged by one number.
+	logDebug(logData << [uptimeCheck: "cec unknown"])
+	asynchttpGet("cecUptimeParse", [uri: "${cecBaseUrl()}/sensor/uptime", timeout: 4])
+}
+
+//	GET /sensor/uptime -> {"id":"sensor-uptime","state":"3600 s","value":3600.0}
+def cecUptimeParse(resp, data) {
+	Map logData = [method: "cecUptimeParse"]
+	Integer uptime = null
+	if (resp.status == 200) {
+		try {
+			def raw = new JsonSlurper().parseText(resp.data).value
+			if (raw != null) { uptime = (raw as BigDecimal) as Integer }
+		} catch (err) {
+			logData << [parseError: err]
+		}
+	} else {
+		logData << [httpStatus: resp.status]
+	}
+
+	if (uptime == null) {
+		//	Power said "unknown" and uptime is unreadable, so there is nothing to
+		//	justify a change.  Hold rather than guess.
+		logWarn(logData << [uptime: "unavailable"] << holdCecBelief())
+		return
+	}
+	logData << [uptime: uptime]
+	if (uptime >= cecBootstrapSecs()) {
+		//	Past the bootstrap window no shutdown can still be in progress, so the
+		//	probe's reachability answer is safe to read as power -- the one place it is.
+		logData << setTvPower(state.apiReachable ? "on" : "off", "probe")
+		logData << [bootstrap: "cec unknown past ${cecBootstrapSecs()}s uptime"]
+	} else {
+		//	Below the window a quiet bus proves nothing:  the board may have started
 		//	inside a ghost whose final STANDBY has not arrived yet.
 		logData << [holding: "cec unknown, uptime ${uptime}s"]
 	}

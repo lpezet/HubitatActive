@@ -98,55 +98,44 @@ Hardware notes, learned the hard way:
   power the TV on when it starts. `cec-ctl --playback` claims a logical address and
   sends no power commands.
 
-### `slwf-08/` — ESPHome. Phase 2, not written yet.
+### `slwf-08/` — ESPHome. Works.
 
 The [SMLIGHT SLWF-08](https://smlight.tech/en-US/products/slwf-08) is an **ESP8266**, so
-this Python daemon cannot run on it — the same logic has to be reimplemented as an
-ESPHome config. Feasibility is confirmed, and the pieces are known:
+this Python daemon cannot run on it — the same belief rule is reimplemented as an
+ESPHome config. See [`slwf-08/README.md`](slwf-08/README.md) for flashing and setup.
 
 | | |
 | --- | --- |
 | CEC pin | **GPIO14** |
-| Component | [`Palakis/esphome-native-hdmi-cec`](https://github.com/Palakis/esphome-native-hdmi-cec) (alt: [`johnboiles/esphome-hdmi-cec`](https://github.com/johnboiles/esphome-hdmi-cec)) |
+| Board | `esp8266: board: esp12e` |
+| Component | [`Palakis/esphome-native-hdmi-cec`](https://github.com/Palakis/esphome-native-hdmi-cec) |
 | Stock firmware YAML | [`smlight-tech/slwf-08`](https://github.com/smlight-tech/slwf-08) |
-| Flashing | OTA, or USB-C with the FLH button ([web flasher](https://web.esphome.io/), CH9102 drivers) |
-| Also supports | [Tasmota HDMI-CEC](https://tasmota.github.io/docs/HDMI_CEC/), GPIO14 |
+| Flashing | USB-C with the FLH button first, OTA after |
 | Bonus | GPIO12 level-shifted for WS2812B, if you want a backlight off the same board |
 
-The component exposes received messages with filters on source, destination and opcode,
-which is exactly what this design needs — the whole belief rule is one trigger:
+**Transport, as resolved.** ESPHome's `web_server` exposes one endpoint per entity and
+cannot serve an arbitrary JSON document, so it serves the same fields as two entities
+rather than one `/power`:
 
-```yaml
-hdmi_cec:
-  on_message:
-    - source: 0x0          # the TV
-      opcode: 0x36         # STANDBY
-      then:
-        - text_sensor.template.publish:
-            id: tv_power
-            state: "off"
-    - source: 0x0          # any other message from the TV means it is awake
-      then:
-        - text_sensor.template.publish:
-            id: tv_power
-            state: "on"
+```
+GET /text_sensor/tv_power  ->  {"id":"...","state":"off","value":"off"}
+GET /sensor/uptime         ->  {"id":"...","state":"3600 s","value":3600.0}
 ```
 
-Trigger order matters: ESPHome evaluates `on_message` triggers in order, so the STANDBY
-filter has to come first or the catch-all swallows it.
+The driver reads whichever shape the `cecType` preference names (`daemon` or
+`slwf-08`), so both implementations stay live and can be A/B'd against the same TV.
+`uptime` is only fetched when power is `unknown`, so the common case is a single GET.
 
-**The open Phase 2 question is serving the contract, not reading CEC.** ESPHome's
-`web_server` exposes one endpoint per entity (`/text_sensor/tv_power`), not an arbitrary
-JSON document, so it cannot serve `/power` as specified without a shim. Two options,
-decided when Phase 2 starts:
+Two fields do not survive the move, and neither is missed. `listener` is not modelled:
+on the board the CEC component and the web server are one firmware image, so an answered
+request *is* a live listener, and there is no "daemon up but listener down" state to
+report. `since`/`heldFor`/`events` are dropped because the driver never read them.
 
-1. Expose `power`, `uptime` and a listener-health sensor as separate entities and teach
-   the driver to read that shape behind the same preference. ESPHome already has built-in
-   `uptime` and WiFi sensors, so most of the contract falls out for free.
-2. Have the ESP **push** on change via `http_request` instead of being polled — instant,
-   but needs a receiving endpoint on the Hubitat side.
-
-Either way nothing about the CEC logic changes, only the transport.
+The push alternative — the ESP calling out on change via `http_request` instead of being
+polled — was **not** taken. It is genuinely better on latency (broadcasts land in ~2 s;
+polling waits up to `pollInterval`), but Hubitat *drivers* cannot expose HTTP endpoints,
+only Apps can, so it means routing through Maker API with a token baked into the ESP
+config. Worth revisiting as a follow-up; not worth it for the initial swap.
 
 The requirement for any such device is that it exposes **raw CEC opcodes**. One that only
 surfaces a "TV power" entity derived from `GIVE_DEVICE_POWER_STATUS` will report

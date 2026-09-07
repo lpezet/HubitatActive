@@ -1,0 +1,144 @@
+#	slwf-08-cec.yaml — hold the TV's power state from HDMI-CEC broadcasts on a
+#	SMLIGHT SLWF-08, and serve it over HTTP for the SamsungTVRemote Hubitat driver.
+#
+#	This is the ESP8266 port of ../daemon/cec-power-daemon.py.  The belief rule is
+#	identical and deliberately tiny:  ANY message from the TV means it is awake,
+#	STANDBY (0x36) is the single exception.  See ../README.md for why polling
+#	GIVE_DEVICE_POWER_STATUS does not work on this TV.
+#
+#	Read the notes below before flashing — three of them are the difference between
+#	this working and it silently lying to you.
+
+substitutions:
+  name: "slwf-08-cec"
+  friendly_name: "SLWF-08 CEC"
+  #	The TV's HDMI port this board is plugged into, as a CEC physical address:
+  #	HDMI1 = 0x1000, HDMI2 = 0x2000, HDMI3 = 0x3000, HDMI4 = 0x4000.  Only matters
+  #	for addressing; listening works regardless.
+  cec_physical_address: "0x4000"
+
+esphome:
+  name: "${name}"
+  friendly_name: "${friendly_name}"
+  on_boot:
+    #	-100 = after wifi/web_server are up.  A listener that just booted has NOT been
+    #	told the TV's state, and guessing is how the ghost bug comes back.  Say so.
+    priority: -100
+    then:
+      - text_sensor.template.publish:
+          id: tv_power
+          state: "unknown"
+
+esp8266:
+  board: esp12e
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  #	A static lease or reservation is strongly advised:  cecHost in the driver is an
+  #	IP, and a DHCP change silently becomes "listener unreachable".
+  ap:
+    ssid: "SLWF-08-CEC-AP"
+    password: !secret ap_password
+
+captive_portal:
+
+logger:
+  #	INFO keeps the CEC traffic visible at http://<ip>/ without flooding a serial log.
+  level: INFO
+
+ota:
+  - platform: esphome
+    password: !secret ota_password
+
+#	NOTE 1 — there is deliberately NO `api:` block here, and this is not an oversight.
+#	ESPHome's native API is Home Assistant only, and worse, the component REBOOTS the
+#	device if no API client connects within reboot_timeout (default 15 min).  On a
+#	Hubitat setup nothing ever connects, so the stock SMLIGHT config would reboot this
+#	board every 15 minutes — and every reboot resets belief to "unknown" and uptime to
+#	zero, which is exactly the state the driver refuses to trust.  Omitting `api:`
+#	entirely is the fix.  (If you ever add it back for HA, set `reboot_timeout: 0s`.)
+
+web_server:
+  #	Pin v2:  v3 changed the REST shapes, and the driver parses these.
+  #	GET /text_sensor/tv_power -> {"id":"text_sensor-tv_power","state":"off","value":"off"}
+  #	GET /sensor/uptime        -> {"id":"sensor-uptime","state":"3600 s","value":3600.0}
+  version: 2
+  port: 80
+
+external_components:
+  #	Canonical name.  The stock SMLIGHT config says `Palakis/esphome-hdmi-cec`, which
+  #	only still works because GitHub 301-redirects the old repo name.
+  - source: github://Palakis/esphome-native-hdmi-cec
+
+globals:
+  #	restore_value MUST be false.  Belief deliberately does not survive a reboot:
+  #	after a restart the board genuinely has not heard from the TV, and a restored
+  #	"on" would be a confident lie.  Mirrors PowerState.__init__ in the daemon.
+  - id: tv_power_state
+    type: std::string
+    restore_value: false
+    initial_value: '"unknown"'
+
+hdmi_cec:
+  pin: GPIO14
+  #	NOTE 2 — claim a real logical address (0x05, "Playback 2") rather than using
+  #	monitor_mode.  Claiming one makes the TV interrogate US directly on wake, which
+  #	guarantees an on-signal even when no other CEC device is on the bus.  Like
+  #	`cec-ctl --playback` in the daemon, this sends no Image View On and no Active
+  #	Source, so it will not wake the TV.  (Do not port cec-client's behaviour here:
+  #	libCEC defaults bActivateSource=1 and powers the TV on at startup.)
+  address: 0x05
+  physical_address: ${cec_physical_address}
+  osd_name: "SLWF-08-CEC"
+  #	NOTE 3 — promiscuous_mode is REQUIRED, not optional.  Without it the component
+  #	only surfaces messages addressed to us or broadcast.  STANDBY is a broadcast so
+  #	it would still arrive, but the TV's wake-up interrogation burst
+  #	(GIVE_DEVICE_VENDOR_ID, GIVE_OSD_NAME, GET_CEC_VERSION...) is DIRECTED at
+  #	individual devices — and that burst lands ~1.4 s before ACTIVE_SOURCE does.
+  #	Turning this off costs you the fastest and most reliable turn-on signal.
+  #	This is the equivalent of the daemon's `cec-ctl -M`.
+  promiscuous_mode: true
+  monitor_mode: false
+  on_message:
+    #	Order matters:  ESPHome evaluates on_message triggers in order and the
+    #	catch-all below would otherwise swallow STANDBY.
+    - source: 0x0
+      opcode: 0x36
+      then:
+        - lambda: |-
+            //	Idempotent by construction.  Repeat STANDBYs are expected: the TV
+            //	sends them at T+0, sometimes again at T+15 s, and a final pair at
+            //	T+126..139 s.  Only a real change is published.
+            if (id(tv_power_state) != "off") {
+              id(tv_power_state) = "off";
+              id(tv_power).publish_state("off");
+              ESP_LOGI("cec", "TV -> off (STANDBY)");
+            }
+    #	Any other message from the TV (logical address 0) means it is awake enough to
+    #	talk.  More robust than whitelisting ACTIVE_SOURCE, and matches the daemon.
+    - source: 0x0
+      then:
+        - lambda: |-
+            if (id(tv_power_state) != "on") {
+              id(tv_power_state) = "on";
+              id(tv_power).publish_state("on");
+              ESP_LOGI("cec", "TV -> on");
+            }
+
+text_sensor:
+  - platform: template
+    name: "TV power"
+    id: tv_power
+    icon: mdi:television
+    #	Published only from the triggers above and on_boot; never polled.
+    update_interval: never
+
+sensor:
+  #	The driver's 150 s bootstrap window reads this:  below it, a quiet bus proves
+  #	nothing, because the board may have started inside a ghost whose final STANDBY
+  #	has not arrived yet.  Stock component, so the contract falls out for free.
+  - platform: uptime
+    name: "Uptime"
+    id: cec_uptime
+    update_interval: 10s
