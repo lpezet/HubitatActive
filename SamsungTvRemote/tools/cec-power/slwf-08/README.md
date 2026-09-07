@@ -38,15 +38,16 @@ esphome version
 
 ### 2. Create `secrets.yaml` next to the config
 
-```yaml
-wifi_ssid: "your-ssid"
-wifi_password: "your-psk"
-ap_password: "fallback-ap-password"     # 8+ chars
-ota_password: "something-long"
+```bash
+cp secrets.yaml.example secrets.yaml
 ```
 
-Do not commit it — `tools/.gitignore` does not cover this directory, so add it if you
-keep secrets here.
+Then fill in the four values. See [`secrets.yaml.example`](secrets.yaml.example) for
+what each one is and the constraints that bite: `ap_password` must be 8+ characters or
+the build fails, and `ota_password` should be set *before* the first flash, because it
+is baked into the running image — lose it and the way back in is USB with the FLH
+button. ESPHome resolves `!secret` against a `secrets.yaml` beside the config being
+compiled, so it belongs in this directory. The `.gitignore` here keeps it untracked.
 
 ### 3. Set the HDMI port
 
