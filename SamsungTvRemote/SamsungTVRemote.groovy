@@ -26,7 +26,20 @@ d.	The streaming app poll interval is in seconds, not minutes, and sub-minute
 	from minutes to seconds once, on the first save under this version.
 e.	dialParse() publishes a running app as soon as its DIAL response lands instead of
 	waiting for dialFinish, so streamingApp no longer trails state.dialFound.
-f.	version() reports 2.3.9.4, matching packageManifest.json.
+f.	version() reports 2.3.9.5-cec while packageManifest.json stays at 2.3.9.5.  The
+	divergence is deliberate: the driver string is only ever compared for equality (in
+	updated(), against the stored driverVersion), so a suffix is safe there and makes
+	it obvious on the device page which build is loaded.  The manifest version is
+	parsed by Hubitat Package Manager to decide whether an update exists, and a
+	non-numeric segment there risks breaking that comparison for anyone on HPM.
+g.	Optional HDMI-CEC power detection.  Port 8001 is not a power signal on 2018 models:
+	after a power-off it answers again for ~100 s while the TV is genuinely off, so
+	switch reads on for a TV that has been off for two minutes.  Set cecHost to the
+	address of a CEC listener (SamsungTvRemote/tools/cec-power) and switch follows the
+	TV's own STANDBY/ACTIVE_SOURCE broadcasts instead.  Leave cecHost blank and the
+	driver behaves exactly as before.  cecType picks the listener: "daemon" for the
+	Python daemon on a Linux host, "slwf-08" for the ESPHome board, which serves the
+	same belief as two web_server entities rather than one JSON document.
 ===========================================================================================*/
 def driverVer() { return version() }
 import groovy.json.JsonOutput
@@ -50,6 +63,9 @@ metadata {
 		attribute "streamingApp", "string"
 		attribute "inMovieApp", "enum", ["true", "false"]
 		command "dialPoll"
+	//	Fork:  HDMI-CEC power detection
+		attribute "tvPowerSource", "enum", ["cec", "probe", "stale"]
+		attribute "cecListener", "enum", ["up", "down", "unreachable", "disabled"]
 	}
 	preferences {
 		input ("deviceIp", "text", title: "Samsung TV Ip", defaultValue: "")
@@ -69,6 +85,17 @@ metadata {
 		}
 		input ("pollInterval","enum", title: "Power Polling Interval (seconds)",
 			   options: ["off", "10", "20", "30", "60"], defaultValue: "60")
+	//	Fork:  HDMI-CEC power detection.  Outside the deviceIp guard on purpose -- these
+	//	are meaningful before a TV is configured, and an input behind that guard becomes
+	//	uneditable if deviceIp is ever cleared.
+		input ("cecHost", "text",
+			   title: "HDMI-CEC listener IP (blank = detect power from the TV probe)",
+			   defaultValue: "")
+		input ("cecType", "enum", title: "HDMI-CEC listener type",
+			   options: ["daemon", "slwf-08"], defaultValue: "daemon")
+		input ("cecPort", "number",
+			   title: "HDMI-CEC listener port (daemon 8099, slwf-08 80)",
+			   defaultValue: 8099)
 	//	Fork:  DIAL-based streaming app detection
 		input ("dialPollInterval", "enum", title: "Streaming App Polling Interval (seconds)",
 			   options: ["10", "20", "30", "60", "300", "600", "1800"], defaultValue: "60")
@@ -112,6 +139,7 @@ def updated() {
 		updStatus << [logEnable: logEnable, infoLog: infoLog]
 		updStatus << [setOnPollInterval: setOnPollInterval()]
 		updStatus << [setDialPollInterval: setDialPollInterval()]
+		updStatus << [cecPower: setCecPower()]
 		if (device.currentValue("streamingApp") == null) {
 			sendEvent(name: "streamingApp", value: "none")
 			sendEvent(name: "inMovieApp", value: "false")
@@ -123,6 +151,35 @@ def updated() {
 		updStatus << [updApps: updateAppCodes()]
 	}
 	logInfo("updated: ${updStatus}")
+}
+
+//	Fork:  HDMI-CEC power detection.  A blank cecHost is the supported default and
+//	leaves power detection exactly as it was before this feature existed.
+def setCecPower() {
+	state.remove("cecLastGood")
+	if (!cecHost) {
+		setCecListener("disabled")
+		return "disabled, power from TV probe"
+	}
+	//	Belief is not carried across a save:  the listener is asked again on the next
+	//	poll and will say "unknown" if it genuinely does not know.
+	setCecListener("down")
+	return cecPowerUrl()
+}
+
+//	Two listeners serve the same belief over different shapes.  "daemon" is the Python
+//	daemon on a Linux host (tools/cec-power/daemon), which serves the whole contract as
+//	one JSON document.  "slwf-08" is the ESPHome board (tools/cec-power/slwf-08), where
+//	ESPHome's web_server exposes one endpoint per entity and cannot serve an arbitrary
+//	document -- so the same fields are read from two entities instead.
+def cecIsEsphome() { return (cecType ?: "daemon") == "slwf-08" }
+
+def cecBaseUrl() {
+	return "http://${cecHost}:${cecPort ?: (cecIsEsphome() ? 80 : 8099)}"
+}
+
+def cecPowerUrl() {
+	return cecIsEsphome() ? "${cecBaseUrl()}/text_sensor/tv_power" : "${cecBaseUrl()}/power"
 }
 
 def setOnPollInterval() {
@@ -192,6 +249,11 @@ def onPoll() {
 		timeout: 6
 	]
 	asynchttpGet("onPollParse", sendCmdParams)
+	//	Fork:  when a CEC listener is configured it, not the probe above, decides power.
+	//	Piggybacks on this schedule, so pollInterval = "off" disables both.
+	if (cecHost) {
+		asynchttpGet("cecPollParse", [uri: cecPowerUrl(), timeout: 4])
+	}
 	if (getDataValue("driverVersion") != driverVer()) {
 		logInfo("Auto Configuring changes to this TV.")
 		updateDriver()
@@ -212,18 +274,184 @@ def onPollParse(resp, data) {
 	}
 	def onOff = "off"
 	if (powerState == "on") { onOff = "on" }
+	//	Fork:  this probe answers "can I reach the TV's API", which is NOT the same
+	//	question as "is the TV powered on".  For ~100 s after a power-off the API keeps
+	//	answering while the TV is off.  Record it either way -- it is what tells us the
+	//	TV is reachable for commands -- but only read it as POWER when no CEC listener
+	//	is configured.
+	state.apiReachable = (onOff == "on")
 	Map logData = [method: "onPollParse", httpStatus: resp.status, 
-				   powerState: powerState, onOff: onOff]
+				   powerState: powerState, apiReachable: state.apiReachable]
+	if (!cecHost) {
+		logData << setTvPower(onOff, "probe")
+	}
+	logDebug(logData)
+}
+
+//	===== Fork:  HDMI-CEC power detection =====
+//	Seconds of listener uptime after which a silent CEC bus can be trusted.  The TV's
+//	final STANDBY of a shutdown lands at most ~139 s after the button, so a listener up
+//	longer than that with no events cannot be sitting inside a ghost window.
+def cecBootstrapSecs() { return 150 }
+
+//	How long a frozen belief stays credible after the listener goes away.
+def cecStaleSecs() { return 120 }
+
+def cecPollParse(resp, data) {
+	Map logData = [method: "cecPollParse"]
+	def cec = null
+	if (resp.status == 200) {
+		try {
+			cec = new JsonSlurper().parseText(resp.data)
+		} catch (err) {
+			logData << [parseError: err]
+		}
+	} else {
+		logData << [httpStatus: resp.status]
+	}
+
+	if (cec == null) {
+		setCecListener("unreachable")
+		logWarn(logData << [listener: "unreachable"] << holdCecBelief())
+		return
+	}
+	if (cecIsEsphome()) {
+		cecEsphomeParse(cec, logData)
+		return
+	}
+
+	String listener = cec.listener ?: "down"
+	setCecListener(listener)
+	if (listener != "up") {
+		logWarn(logData << [listener: listener] << holdCecBelief())
+		return
+	}
+
+	state.cecLastGood = now()
+	String power = cec.power
+	Integer uptime = (cec.uptime ?: 0) as Integer
+	logData << [power: power, uptime: uptime, lastEvent: cec.lastEvent]
+
+	if (power == "on" || power == "off") {
+		logData << setTvPower(power, "cec")
+	} else if (uptime >= cecBootstrapSecs()) {
+		//	"unknown" is honest, not an error:  broadcasts cannot be polled for, so a
+		//	listener that just started has genuinely not been told the TV's state.  Past
+		//	the bootstrap window no shutdown can still be in progress, so the probe's
+		//	reachability answer is safe to read as power -- the one place it is.
+		logData << setTvPower(state.apiReachable ? "on" : "off", "probe")
+		logData << [bootstrap: "cec unknown past ${cecBootstrapSecs()}s uptime"]
+	} else {
+		//	Below the window a quiet bus proves nothing:  the listener may have started
+		//	inside a ghost whose final STANDBY has not arrived yet.
+		logData << [holding: "cec unknown, uptime ${uptime}s"]
+	}
+	logDebug(logData)
+}
+
+//	===== Fork:  SLWF-08 (ESPHome) shape =====
+//	GET /text_sensor/tv_power -> {"id":"text_sensor-tv_power","state":"off","value":"off"}
+//
+//	There is no listener-health field to read and none is needed:  on the board the CEC
+//	component and the web server are one firmware image, so an answered request IS a
+//	live listener.  The daemon's "up but listener down" state cannot occur here -- if
+//	the CEC side dies the whole board is gone, which surfaces as "unreachable" above.
+def cecEsphomeParse(cec, Map logData) {
+	setCecListener("up")
+	state.cecLastGood = now()
+	String power = cec.value ?: cec.state
+	logData << [power: power]
+
+	if (power == "on" || power == "off") {
+		logData << setTvPower(power, "cec")
+		logDebug(logData)
+		return
+	}
+	//	"unknown" is the only branch that needs uptime, so it is the only one that costs
+	//	a second request -- the common case stays a single GET.  The bootstrap constant
+	//	deliberately stays in the driver rather than being duplicated into the YAML, so
+	//	both listeners are judged by one number.
+	logDebug(logData << [uptimeCheck: "cec unknown"])
+	asynchttpGet("cecUptimeParse", [uri: "${cecBaseUrl()}/sensor/uptime", timeout: 4])
+}
+
+//	GET /sensor/uptime -> {"id":"sensor-uptime","state":"3600 s","value":3600.0}
+def cecUptimeParse(resp, data) {
+	Map logData = [method: "cecUptimeParse"]
+	Integer uptime = null
+	if (resp.status == 200) {
+		try {
+			def raw = new JsonSlurper().parseText(resp.data).value
+			if (raw != null) { uptime = (raw as BigDecimal) as Integer }
+		} catch (err) {
+			logData << [parseError: err]
+		}
+	} else {
+		logData << [httpStatus: resp.status]
+	}
+
+	if (uptime == null) {
+		//	Power said "unknown" and uptime is unreadable, so there is nothing to
+		//	justify a change.  Hold rather than guess.
+		logWarn(logData << [uptime: "unavailable"] << holdCecBelief())
+		return
+	}
+	logData << [uptime: uptime]
+	if (uptime >= cecBootstrapSecs()) {
+		//	Past the bootstrap window no shutdown can still be in progress, so the
+		//	probe's reachability answer is safe to read as power -- the one place it is.
+		logData << setTvPower(state.apiReachable ? "on" : "off", "probe")
+		logData << [bootstrap: "cec unknown past ${cecBootstrapSecs()}s uptime"]
+	} else {
+		//	Below the window a quiet bus proves nothing:  the board may have started
+		//	inside a ghost whose final STANDBY has not arrived yet.
+		logData << [holding: "cec unknown, uptime ${uptime}s"]
+	}
+	logDebug(logData)
+}
+
+//	The listener is gone, so belief is frozen.  Deliberately does NOT fall back to
+//	reading port 8001 as power:  that is the bug this whole change removes, and a
+//	rarely-exercised fallback containing it is worse than no fallback -- it fires the
+//	same wrong automations, just less predictably.  Hold, mark stale, and be loud.
+def holdCecBelief() {
+	Long lastGood = (state.cecLastGood ?: 0L) as Long
+	Integer age = lastGood ? ((now() - lastGood) / 1000) as Integer : -1
+	Map data = [heldBelief: device.currentValue("switch"), staleFor: "${age}s"]
+	if (age > cecStaleSecs() || age < 0) {
+		if (device.currentValue("tvPowerSource") != "stale") {
+			sendEvent(name: "tvPowerSource", value: "stale")
+			data << [tvPowerSource: "stale"]
+		}
+	}
+	return data
+}
+
+def setCecListener(String value) {
+	if (device.currentValue("cecListener") != value) {
+		sendEvent(name: "cecListener", value: value)
+	}
+}
+
+//	The ONLY call site for sendEvent(name: "switch") in this driver.  Everything that
+//	decides power routes through here, so "what set the switch, and on what evidence"
+//	is answerable from tvPowerSource alone.
+def setTvPower(String onOff, String source) {
+	Map data = [:]
+	if (device.currentValue("tvPowerSource") != source) {
+		sendEvent(name: "tvPowerSource", value: source)
+		data << [tvPowerSource: source]
+	}
 	if (device.currentValue("switch") != onOff) {
 		sendEvent(name: "switch", value: onOff)
-		logData << [switch: onOff]
+		data << [switch: onOff]
 		if (onOff == "on") {
 			runIn(5, setPowerOnMode)
 		} else {
 			setPowerOffMode()
 		}
 	}
-	logDebug(logData)
+	return data
 }
 
 //	===== Fork:  DIAL Streaming App Detection =====
@@ -1690,7 +1918,7 @@ library ( // library marker davegut.Logging, line 1
 
 def nameSpace() { return "lpezet" } // library marker davegut.Logging, line 10
 
-def version() { return "2.3.9.4" } // library marker davegut.Logging, line 12
+def version() { return "2.3.9.5-cec" } // library marker davegut.Logging, line 12
 
 def label() { // library marker davegut.Logging, line 14
 	if (device) {  // library marker davegut.Logging, line 15
